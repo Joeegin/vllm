@@ -211,6 +211,10 @@ class TurboQuantMetadata(AttentionMetadata):
     # without per-step D2H syncs.
     query_start_loc_cpu: torch.Tensor | None = None
     seq_lens_cpu: torch.Tensor | None = None
+    # True if any prefill request already has KV in the cache (a chunked-prefill
+    # continuation or a prefix-cache hit). Defaults to True so metadata built
+    # without this check never takes the first-chunk fast path.
+    prefill_has_prior_kv: bool = True
 
 
 class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
@@ -282,6 +286,16 @@ class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
             cam, decode_threshold=self.reorder_batch_threshold
         )
 
+        # seq_lens_cpu_upper_bound is exact for prefill rows.
+        prefill_has_prior_kv = True
+        seq_lens_cpu = cam.seq_lens_cpu_upper_bound
+        if seq_lens_cpu is not None:
+            end = num_decodes + num_prefills
+            qsl = cam.query_start_loc_cpu[num_decodes : end + 1]
+            prefill_has_prior_kv = bool(
+                (seq_lens_cpu[num_decodes:end] > qsl[1:] - qsl[:-1]).any()
+            )
+
         return TurboQuantMetadata(
             seq_lens=cam.seq_lens,
             slot_mapping=cam.slot_mapping,
@@ -295,6 +309,7 @@ class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
             num_decode_tokens=num_decode_tokens,
             query_start_loc_cpu=cam.query_start_loc_cpu,
             seq_lens_cpu=cam.seq_lens_cpu_upper_bound,
+            prefill_has_prior_kv=prefill_has_prior_kv,
         )
 
 
@@ -614,10 +629,6 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             )
 
             # --- Prefill portion (remaining requests) ---
-            # CRITICAL: use prefill-specific max_seq_len so flash_attn's
-            # fast path (max_query_len == max_seq_len) triggers for
-            # first-chunk prefills. Using full-batch max_seq_len breaks
-            # this because decode requests inflate max_seq_len.
             prefill_seq_lens = attn_metadata.seq_lens[num_decodes:]
             # Use the CPU-resident `seq_lens` upper-bound from the metadata
             # (populated in the builder) to compute the prefill sub-batch
@@ -647,6 +658,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 seq_lens_cpu=attn_metadata.seq_lens_cpu[num_decodes:]
                 if attn_metadata.seq_lens_cpu is not None
                 else None,
+                prefill_has_prior_kv=attn_metadata.prefill_has_prior_kv,
             )
             k = key[:N].view(N, self.num_kv_heads, self.head_size)
             v = value[:N].view(N, self.num_kv_heads, self.head_size)
@@ -733,10 +745,11 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
     ) -> torch.Tensor:
         N, Hq, D = query.shape
 
-        # Fast path: use flash_attn for first-chunk prefills (all K/V in batch).
-        # max_query_len == max_seq_len means no request has prior cached KV.
-        # Both are Python ints — no GPU sync.
-        if _HAS_FLASH_ATTN and attn_metadata.max_query_len == attn_metadata.max_seq_len:
+        # Fast path: use flash_attn when every request is a first-chunk prefill
+        # (all K/V in batch). max_query_len == max_seq_len is not sufficient: it
+        # only says the longest request has no prior KV, while a shorter
+        # continuation in the same batch would silently lose its cached context.
+        if _HAS_FLASH_ATTN and not attn_metadata.prefill_has_prior_kv:
             return self._flash_attn_varlen(
                 q=query,
                 k=key,

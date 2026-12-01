@@ -435,6 +435,75 @@ class TestTurboQuantWorkspaceReservation:
         ]
 
 
+class TestTurboQuantPrefillFastPath:
+    """The first-chunk flash_attn fast path must only be taken when no prefill
+    request has KV in the cache. max_query_len == max_seq_len is not enough: a
+    continuation chunk batched with a longer (or equally long) new prompt
+    satisfies it and would lose its cached context."""
+
+    @staticmethod
+    def _build(query_lens: list[int], seq_lens: list[int]):
+        from vllm.v1.attention.backend import CommonAttentionMetadata
+        from vllm.v1.attention.backends import turboquant_attn
+
+        builder = turboquant_attn.TurboQuantMetadataBuilder(
+            kv_cache_spec=TestTurboQuantWorkspaceReservation._fake_kv_cache_spec(),
+            layer_names=["layers.0.self_attn.attn"],
+            vllm_config=TestTurboQuantWorkspaceReservation._fake_vllm_config(),
+            device=torch.device("cpu"),
+        )
+        qsl = torch.tensor([0, *torch.tensor(query_lens).cumsum(0).tolist()])
+        seq = torch.tensor(seq_lens, dtype=torch.int32)
+        num_tokens = int(qsl[-1])
+        cam = CommonAttentionMetadata(
+            query_start_loc=qsl.to(torch.int32),
+            query_start_loc_cpu=qsl.to(torch.int32),
+            seq_lens=seq,
+            num_reqs=len(query_lens),
+            num_actual_tokens=num_tokens,
+            max_query_len=max(query_lens),
+            max_seq_len=max(seq_lens),
+            block_table_tensor=torch.zeros(len(query_lens), 1, dtype=torch.int32),
+            slot_mapping=torch.zeros(num_tokens, dtype=torch.int64),
+            seq_lens_cpu_upper_bound=seq,
+        )
+        return builder.build(0, cam)
+
+    @pytest.mark.parametrize(
+        "query_lens, seq_lens, expected",
+        [
+            # Continuation (1616 of 6000) batched with a 6000-token new prompt:
+            # max_query_len == max_seq_len, yet the first request has prior KV.
+            ([1616, 6000], [6000, 6000], True),
+            # Continuation shorter than a new prompt in the same batch.
+            ([500, 4000], [3000, 4000], True),
+            # Only first-chunk prefills.
+            ([6000, 2192], [6000, 2192], False),
+            # Decodes first, then a first-chunk prefill: decodes do not count.
+            ([1, 1, 500], [100, 200, 500], False),
+            # Decodes first, then a continuation.
+            ([1, 300], [100, 900], True),
+        ],
+    )
+    def test_prefill_has_prior_kv(self, query_lens, seq_lens, expected):
+        md = self._build(query_lens, seq_lens)
+        assert md.prefill_has_prior_kv is expected
+
+    def test_metadata_without_check_defaults_to_safe_path(self):
+        from vllm.v1.attention.backends.turboquant_attn import TurboQuantMetadata
+
+        md = TurboQuantMetadata(
+            seq_lens=torch.tensor([6000]),
+            slot_mapping=torch.zeros(1),
+            block_table=torch.zeros(1, 1),
+            query_start_loc=torch.tensor([0, 6000]),
+            max_query_len=6000,
+            max_seq_len=6000,
+            is_prefill=True,
+        )
+        assert md.prefill_has_prior_kv is True
+
+
 # ============================================================================
 # Centroids tests (CPU-only)
 # ============================================================================
